@@ -6,11 +6,17 @@ import { createTransport, Transporter } from 'nodemailer';
 type DelayStats = {
   sampleCount: number;
   averageMs: number | null;
+  low1PercentAverageMs: number | null;
   minMs: number | null;
   p50Ms: number | null;
   p95Ms: number | null;
   p99Ms: number | null;
   maxMs: number | null;
+};
+
+type RatioStats = {
+  sentSuccess: string;
+  receivedOverSent: string;
 };
 
 type PendingDelivery = {
@@ -40,6 +46,7 @@ type MailCheckStatus = {
   pendingCount: number;
   receivedCount: number;
   lastReceivedAt: string | null;
+  ratios: RatioStats;
   delayStats: DelayStats;
   smtpHost: string;
   smtpPort: number;
@@ -82,6 +89,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   private readonly imapMailbox = process.env.IMAP_MAILBOX ?? 'INBOX';
   private readonly imapSecure = process.env.IMAP_SECURE !== 'false';
   private readonly imapPollMs = Number(process.env.IMAP_POLL_MS ?? 15_000);
+  private readonly imapDebug = process.env.IMAP_DEBUG === 'true';
 
   onModuleInit(): void {
     if (!this.isEnabled || process.env.NODE_ENV === 'test') {
@@ -148,6 +156,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       pendingCount: this.pendingDeliveries.size,
       receivedCount: this.deliverySamples.length,
       lastReceivedAt: this.lastReceivedAt,
+      ratios: this.getRatioStats(),
       delayStats: this.getDelayStats(),
       smtpHost: this.smtpHost,
       smtpPort: this.smtpPort,
@@ -192,8 +201,11 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
         <tr><td>Tracking Enabled</td><td>${status.trackingEnabled}</td></tr>
         <tr><td>Pending Delivery</td><td>${status.pendingCount}</td></tr>
         <tr><td>Received Samples</td><td>${status.receivedCount}</td></tr>
+        <tr><td>Sent Success / Total</td><td>${status.ratios.sentSuccess}</td></tr>
+        <tr><td>Received / Sent</td><td>${status.ratios.receivedOverSent}</td></tr>
         <tr><td>Last Received</td><td>${status.lastReceivedAt ?? '-'}</td></tr>
         <tr><td>Delay Avg</td><td>${this.formatMetric(status.delayStats.averageMs)}</td></tr>
+        <tr><td>Delay 1% Low Avg</td><td>${this.formatMetric(status.delayStats.low1PercentAverageMs)}</td></tr>
         <tr><td>Delay P50</td><td>${this.formatMetric(status.delayStats.p50Ms)}</td></tr>
         <tr><td>Delay P95</td><td>${this.formatMetric(status.delayStats.p95Ms)}</td></tr>
         <tr><td>Delay P99</td><td>${this.formatMetric(status.delayStats.p99Ms)}</td></tr>
@@ -285,6 +297,9 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       host: this.imapHost,
       port: this.imapPort,
       secure: this.imapSecure,
+      logger: this.imapDebug ? undefined : false,
+      emitLogs: this.imapDebug,
+      logRaw: this.imapDebug,
       auth: {
         user: this.imapUser,
         pass: this.imapPass,
@@ -370,6 +385,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       return {
         sampleCount: 0,
         averageMs: null,
+        low1PercentAverageMs: null,
         minMs: null,
         p50Ms: null,
         p95Ms: null,
@@ -387,6 +403,7 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     return {
       sampleCount: delays.length,
       averageMs: Math.round(total / delays.length),
+      low1PercentAverageMs: this.getTopPercentAverage(delays, 0.01),
       minMs: delays[0],
       p50Ms: this.getPercentile(delays, 0.5),
       p95Ms: this.getPercentile(delays, 0.95),
@@ -395,9 +412,23 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private getRatioStats(): RatioStats {
+    return {
+      sentSuccess: `${this.successCount}/${this.sendIndex}`,
+      receivedOverSent: `${this.deliverySamples.length}/${this.sendIndex}`,
+    };
+  }
+
   private getPercentile(values: number[], percentile: number): number {
     const index = Math.max(0, Math.ceil(values.length * percentile) - 1);
     return values[index];
+  }
+
+  private getTopPercentAverage(values: number[], ratio: number): number {
+    const size = Math.max(1, Math.ceil(values.length * ratio));
+    const topSlice = values.slice(values.length - size);
+    const total = topSlice.reduce((sum, value) => sum + value, 0);
+    return Math.round(total / topSlice.length);
   }
 
   private readHeader(headers: Buffer | undefined, key: string): string | null {
@@ -425,8 +456,11 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   }
 
   private logStatus(result: 'SUCCESS' | 'FAILED'): void {
+    const ratios = this.getRatioStats();
+    const delayStats = this.getDelayStats();
+
     console.log(
-      `[${result}] sent=${this.sendIndex}, success=${this.successCount}, failed=${this.failCount}, pending=${this.pendingDeliveries.size}, received=${this.deliverySamples.length}, lastError=${this.lastError ?? '-'} `,
+      `[${result}] sentSuccess=${ratios.sentSuccess}, receivedOverSent=${ratios.receivedOverSent}, avgDelay=${this.formatMetric(delayStats.averageMs)}, low1Avg=${this.formatMetric(delayStats.low1PercentAverageMs)}, failed=${this.failCount}, pending=${this.pendingDeliveries.size}, lastError=${this.lastError ?? '-'}`,
     );
   }
 }
