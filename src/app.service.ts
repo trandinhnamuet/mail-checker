@@ -1,5 +1,32 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'crypto';
+import { ImapFlow } from 'imapflow';
 import { createTransport, Transporter } from 'nodemailer';
+
+type DelayStats = {
+  sampleCount: number;
+  averageMs: number | null;
+  minMs: number | null;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  p99Ms: number | null;
+  maxMs: number | null;
+};
+
+type PendingDelivery = {
+  traceId: string;
+  subject: string;
+  sentAt: string;
+  sentAtMs: number;
+};
+
+type DeliverySample = {
+  traceId: string;
+  subject: string;
+  sentAt: string;
+  receivedAt: string;
+  delayMs: number;
+};
 
 type MailCheckStatus = {
   totalSent: number;
@@ -9,6 +36,11 @@ type MailCheckStatus = {
   lastAttemptAt: string | null;
   lastSuccessAt: string | null;
   lastError: string | null;
+  trackingEnabled: boolean;
+  pendingCount: number;
+  receivedCount: number;
+  lastReceivedAt: string | null;
+  delayStats: DelayStats;
   smtpHost: string;
   smtpPort: number;
   target: string;
@@ -19,15 +51,23 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   private readonly intervalMs = 30_000;
   private readonly startedAt = new Date().toISOString();
   private readonly isEnabled = process.env.MAIL_CHECK_ENABLED !== 'false';
+  private readonly deliveryPrefix = '[MAIL-CHECK';
+  private readonly maxSamples = Number(process.env.MAX_DELIVERY_SAMPLES ?? 1000);
   private transporter!: Transporter;
   private timer: NodeJS.Timeout | null = null;
+  private deliveryTimer: NodeJS.Timeout | null = null;
   private isSending = false;
+  private isPollingInbox = false;
   private sendIndex = 0;
   private successCount = 0;
   private failCount = 0;
   private lastAttemptAt: string | null = null;
   private lastSuccessAt: string | null = null;
   private lastError: string | null = null;
+  private lastReceivedAt: string | null = null;
+  private lastScannedUid = 0;
+  private readonly pendingDeliveries = new Map<string, PendingDelivery>();
+  private readonly deliverySamples: DeliverySample[] = [];
 
   private readonly smtpHost = process.env.SMTP_HOST ?? '';
   private readonly smtpPort = Number(process.env.SMTP_PORT ?? 465);
@@ -35,6 +75,13 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
   private readonly smtpPass = process.env.SMTP_PASS ?? '';
   private readonly smtpFrom = process.env.SMTP_FROM ?? this.smtpUser;
   private readonly target = process.env.TARGET ?? '';
+  private readonly imapHost = process.env.IMAP_HOST ?? '';
+  private readonly imapPort = Number(process.env.IMAP_PORT ?? 993);
+  private readonly imapUser = process.env.IMAP_USER ?? '';
+  private readonly imapPass = process.env.IMAP_PASS ?? '';
+  private readonly imapMailbox = process.env.IMAP_MAILBOX ?? 'INBOX';
+  private readonly imapSecure = process.env.IMAP_SECURE !== 'false';
+  private readonly imapPollMs = Number(process.env.IMAP_POLL_MS ?? 15_000);
 
   onModuleInit(): void {
     if (!this.isEnabled || process.env.NODE_ENV === 'test') {
@@ -59,6 +106,20 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       void this.sendCheckMail();
     }, this.intervalMs);
 
+    if (this.isDeliveryTrackingEnabled()) {
+      void this.pollInboxForDelivery();
+      this.deliveryTimer = setInterval(() => {
+        void this.pollInboxForDelivery();
+      }, this.imapPollMs);
+      console.log(
+        `Delivery tracking enabled. Polling ${this.imapMailbox} every ${this.imapPollMs}ms.`,
+      );
+    } else {
+      console.log(
+        'Delivery tracking disabled. Set IMAP_HOST, IMAP_PORT, IMAP_USER and IMAP_PASS to measure inbox arrival.',
+      );
+    }
+
     console.log(`Mail checker started. Sending to ${this.target} every 30s.`);
   }
 
@@ -66,6 +127,11 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+
+    if (this.deliveryTimer) {
+      clearInterval(this.deliveryTimer);
+      this.deliveryTimer = null;
     }
   }
 
@@ -78,6 +144,11 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       lastAttemptAt: this.lastAttemptAt,
       lastSuccessAt: this.lastSuccessAt,
       lastError: this.lastError,
+      trackingEnabled: this.isDeliveryTrackingEnabled(),
+      pendingCount: this.pendingDeliveries.size,
+      receivedCount: this.deliverySamples.length,
+      lastReceivedAt: this.lastReceivedAt,
+      delayStats: this.getDelayStats(),
       smtpHost: this.smtpHost,
       smtpPort: this.smtpPort,
       target: this.target,
@@ -118,6 +189,15 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
         <tr><td class="err">Failed</td><td class="err">${status.failCount}</td></tr>
         <tr><td>Last Attempt</td><td>${status.lastAttemptAt ?? '-'}</td></tr>
         <tr><td>Last Success</td><td>${status.lastSuccessAt ?? '-'}</td></tr>
+        <tr><td>Tracking Enabled</td><td>${status.trackingEnabled}</td></tr>
+        <tr><td>Pending Delivery</td><td>${status.pendingCount}</td></tr>
+        <tr><td>Received Samples</td><td>${status.receivedCount}</td></tr>
+        <tr><td>Last Received</td><td>${status.lastReceivedAt ?? '-'}</td></tr>
+        <tr><td>Delay Avg</td><td>${this.formatMetric(status.delayStats.averageMs)}</td></tr>
+        <tr><td>Delay P50</td><td>${this.formatMetric(status.delayStats.p50Ms)}</td></tr>
+        <tr><td>Delay P95</td><td>${this.formatMetric(status.delayStats.p95Ms)}</td></tr>
+        <tr><td>Delay P99</td><td>${this.formatMetric(status.delayStats.p99Ms)}</td></tr>
+        <tr><td>Delay Max</td><td>${this.formatMetric(status.delayStats.maxMs)}</td></tr>
         <tr><td>Last Error</td><td>${status.lastError ?? '-'}</td></tr>
       </table>
       <p>Auto refresh: 5s</p>
@@ -151,10 +231,18 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     this.sendIndex += 1;
     this.lastAttemptAt = new Date().toISOString();
 
-    const subject = `[MAIL-CHECK #${this.sendIndex}] SMTP Health Check`;
+    const traceId = randomUUID();
+    const pendingDelivery: PendingDelivery = {
+      traceId,
+      sentAt: this.lastAttemptAt,
+      sentAtMs: Date.parse(this.lastAttemptAt),
+      subject: `${this.deliveryPrefix} #${this.sendIndex}] SMTP Health Check`,
+    };
+
     const text = [
       `Mail checker ping #${this.sendIndex}`,
-      `Time: ${this.lastAttemptAt}`,
+      `Trace ID: ${traceId}`,
+      `Time: ${pendingDelivery.sentAt}`,
       `Host: ${this.smtpHost}:${this.smtpPort}`,
     ].join('\n');
 
@@ -162,13 +250,18 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
       await this.transporter.sendMail({
         from: this.smtpFrom,
         to: this.target,
-        subject,
+        subject: pendingDelivery.subject,
+        headers: {
+          'X-Mail-Check-Id': traceId,
+          'X-Mail-Check-Sent-At': pendingDelivery.sentAt,
+        },
         text,
       });
 
       this.successCount += 1;
       this.lastSuccessAt = new Date().toISOString();
       this.lastError = null;
+      this.pendingDeliveries.set(traceId, pendingDelivery);
 
       this.logStatus('SUCCESS');
     } catch (error) {
@@ -181,9 +274,159 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async pollInboxForDelivery(): Promise<void> {
+    if (!this.isDeliveryTrackingEnabled() || this.isPollingInbox) {
+      return;
+    }
+
+    this.isPollingInbox = true;
+
+    const client = new ImapFlow({
+      host: this.imapHost,
+      port: this.imapPort,
+      secure: this.imapSecure,
+      auth: {
+        user: this.imapUser,
+        pass: this.imapPass,
+      },
+    });
+
+    try {
+      await client.connect();
+      const lock = await client.getMailboxLock(this.imapMailbox);
+
+      try {
+        const messages = await client.fetchAll(
+          {
+            uid: `${this.lastScannedUid + 1}:*`,
+            to: this.target,
+            subject: this.deliveryPrefix,
+          },
+          {
+            uid: true,
+            internalDate: true,
+            headers: ['x-mail-check-id'],
+          },
+          { uid: true },
+        );
+
+        for (const message of messages) {
+          this.lastScannedUid = Math.max(this.lastScannedUid, message.uid);
+
+          const traceId = this.readHeader(message.headers, 'x-mail-check-id');
+          if (!traceId) {
+            continue;
+          }
+
+          const pendingDelivery = this.pendingDeliveries.get(traceId);
+          if (!pendingDelivery) {
+            continue;
+          }
+
+          const receivedAt = new Date(message.internalDate ?? Date.now()).toISOString();
+          const delayMs = Math.max(
+            0,
+            Date.parse(receivedAt) - pendingDelivery.sentAtMs,
+          );
+
+          this.pendingDeliveries.delete(traceId);
+          this.lastReceivedAt = receivedAt;
+          this.deliverySamples.push({
+            traceId,
+            subject: pendingDelivery.subject,
+            sentAt: pendingDelivery.sentAt,
+            receivedAt,
+            delayMs,
+          });
+
+          if (this.deliverySamples.length > this.maxSamples) {
+            this.deliverySamples.splice(0, this.deliverySamples.length - this.maxSamples);
+          }
+        }
+      } finally {
+        lock.release();
+      }
+    } catch (error) {
+      this.lastError = error instanceof Error ? error.message : 'Unknown IMAP error';
+      this.logStatus('FAILED');
+    } finally {
+      this.isPollingInbox = false;
+      await client.logout().catch(() => undefined);
+    }
+  }
+
+  private isDeliveryTrackingEnabled(): boolean {
+    return Boolean(
+      this.imapHost &&
+        this.imapPort &&
+        !Number.isNaN(this.imapPort) &&
+        this.imapUser &&
+        this.imapPass,
+    );
+  }
+
+  private getDelayStats(): DelayStats {
+    if (this.deliverySamples.length === 0) {
+      return {
+        sampleCount: 0,
+        averageMs: null,
+        minMs: null,
+        p50Ms: null,
+        p95Ms: null,
+        p99Ms: null,
+        maxMs: null,
+      };
+    }
+
+    const delays = this.deliverySamples
+      .map((sample) => sample.delayMs)
+      .sort((left, right) => left - right);
+
+    const total = delays.reduce((sum, value) => sum + value, 0);
+
+    return {
+      sampleCount: delays.length,
+      averageMs: Math.round(total / delays.length),
+      minMs: delays[0],
+      p50Ms: this.getPercentile(delays, 0.5),
+      p95Ms: this.getPercentile(delays, 0.95),
+      p99Ms: this.getPercentile(delays, 0.99),
+      maxMs: delays[delays.length - 1],
+    };
+  }
+
+  private getPercentile(values: number[], percentile: number): number {
+    const index = Math.max(0, Math.ceil(values.length * percentile) - 1);
+    return values[index];
+  }
+
+  private readHeader(headers: Buffer | undefined, key: string): string | null {
+    if (!headers) {
+      return null;
+    }
+
+    const text = headers.toString('utf8');
+    const regex = new RegExp(`^${key}:\\s*(.+)$`, 'im');
+    const match = text.match(regex);
+
+    return match?.[1]?.trim() ?? null;
+  }
+
+  private formatMetric(value: number | null): string {
+    if (value === null) {
+      return '-';
+    }
+
+    if (value < 1000) {
+      return `${value} ms`;
+    }
+
+    return `${(value / 1000).toFixed(2)} s`;
+  }
+
   private logStatus(result: 'SUCCESS' | 'FAILED'): void {
     console.log(
-      `[${result}] sent=${this.sendIndex}, success=${this.successCount}, failed=${this.failCount}, lastError=${this.lastError ?? '-'} `,
+      `[${result}] sent=${this.sendIndex}, success=${this.successCount}, failed=${this.failCount}, pending=${this.pendingDeliveries.size}, received=${this.deliverySamples.length}, lastError=${this.lastError ?? '-'} `,
     );
   }
 }
