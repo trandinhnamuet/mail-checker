@@ -354,6 +354,14 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
             delayMs,
           });
 
+          this.logDeliveredMail(
+            pendingDelivery.subject,
+            traceId,
+            pendingDelivery.sentAt,
+            receivedAt,
+            delayMs,
+          );
+
           if (this.deliverySamples.length > this.maxSamples) {
             this.deliverySamples.splice(0, this.deliverySamples.length - this.maxSamples);
           }
@@ -461,6 +469,18 @@ export class AppService implements OnModuleInit, OnModuleDestroy {
 
     console.log(
       `[${result}] sentSuccess=${ratios.sentSuccess}, receivedOverSent=${ratios.receivedOverSent}, avgDelay=${this.formatMetric(delayStats.averageMs)}, low1Avg=${this.formatMetric(delayStats.low1PercentAverageMs)}, failed=${this.failCount}, pending=${this.pendingDeliveries.size}, lastError=${this.lastError ?? '-'}`,
+    );
+  }
+
+  private logDeliveredMail(
+    subject: string,
+    traceId: string,
+    sentAt: string,
+    receivedAt: string,
+    delayMs: number,
+  ): void {
+    console.log(
+      `[DELIVERED] subject="${subject}", traceId=${traceId}, sentAt=${sentAt}, receivedAt=${receivedAt}, deliveryDelay=${this.formatMetric(delayMs)}`,
     );
   }
 }
